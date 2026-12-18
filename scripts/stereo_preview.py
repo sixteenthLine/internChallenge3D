@@ -18,19 +18,36 @@ def reconstruct(source, output, width=720):
     gray = [cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in (left, right)]
     disparities = int(np.ceil(float(calibration["ndisp"]) * scale / 16)) * 16
 
-    def match(a, b, minimum):
-        matcher = cv2.StereoSGBM_create(minDisparity=minimum, numDisparities=disparities,
-                                        blockSize=5, P1=8 * 25, P2=32 * 25,
-                                        uniquenessRatio=7, speckleWindowSize=60, speckleRange=2)
-        return matcher.compute(a, b).astype(np.float32) / 16
+    def estimate(images, count):
+        def match(a, b, minimum):
+            matcher = cv2.StereoSGBM_create(minDisparity=minimum, numDisparities=count,
+                                            blockSize=5, P1=8 * 25, P2=32 * 25,
+                                            uniquenessRatio=7, speckleWindowSize=60, speckleRange=2)
+            return matcher.compute(a, b).astype(np.float32) / 16
 
-    forward = match(*gray, 0)
-    reverse = match(gray[1], gray[0], -disparities)
-    y, x = np.indices(forward.shape)
-    xr = np.rint(x - forward).astype(int)
-    reverse_at = reverse[y, xr.clip(0, width - 1)]
-    valid = forward > 0
-    consistent = valid & (xr >= 0) & (xr < width) & (reverse_at >= -disparities) & (np.abs(forward + reverse_at) <= 1)
+        forward = match(*images, 0)
+        reverse = match(images[1], images[0], -count)
+        y, x = np.indices(forward.shape)
+        xr = np.rint(x - forward).astype(int)
+        reverse_at = reverse[y, xr.clip(0, forward.shape[1] - 1)]
+        consistent = ((forward > 0) & (xr >= 0) & (xr < forward.shape[1]) &
+                      (reverse_at >= -count) & (np.abs(forward + reverse_at) <= 1))
+        return forward, consistent
+
+    forward, consistent = estimate(gray, disparities)
+    baseline = forward.copy()
+    # Coarser matching gives textureless surfaces a wider support window.
+    # Require reciprocal matches there as well and never overwrite a fine match.
+    coarse, supported = estimate([cv2.pyrDown(im) for im in gray], int(np.ceil(disparities / 32)) * 16)
+    coarse_up = cv2.resize(coarse * 2, size, interpolation=cv2.INTER_NEAREST)
+    fill = ~consistent & cv2.resize(supported.astype("uint8"), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+    # Only bridge small holes whose fine-scale neighbours support that depth.
+    kernel = (7, 7)
+    support = cv2.boxFilter(consistent.astype(np.float32), -1, kernel)
+    local = cv2.boxFilter(np.where(consistent, forward, 0), -1, kernel) / np.maximum(support, 1e-6)
+    fill &= (support > 0.35) & (np.abs(local - coarse_up) <= 0.85)
+    forward[fill] = coarse_up[fill]
+    consistent |= fill
     # Millimetres. Account for the offset between the two principal points.
     depth = np.zeros(size[::-1], np.uint16)
     z = matrix[0, 0] * scale * float(calibration["baseline"]) / (forward[consistent] + float(calibration["doffs"]) * scale)
@@ -59,9 +76,9 @@ def reconstruct(source, output, width=720):
             endian = "<f4" if float(stream.readline()) < 0 else ">f4"
             data = np.fromfile(stream, endian).reshape(h, w)[::-1]
         truth = cv2.resize(data, size, interpolation=cv2.INTER_NEAREST) * scale
-        for label, mask in [("SGBM", valid), ("Consistency filter", consistent)]:
+        for label, estimate_map, mask in [("SGBM", baseline, baseline > 0), ("Two-scale consistency", forward, consistent)]:
             observed = mask & np.isfinite(truth)
-            bad = np.abs(forward[observed] - truth[observed]) > 1
+            bad = np.abs(estimate_map[observed] - truth[observed]) > 1
             print(f"{label}: {bad.mean():.2%} above 1 px, {observed.sum() / np.isfinite(truth).sum():.2%} coverage")
 
 
