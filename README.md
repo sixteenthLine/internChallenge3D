@@ -38,7 +38,7 @@ python scripts/stereo_preview.py Motorcycle previews/Motorcycle
 python scripts/stereo_preview.py Adirondack previews/Adirondack
 ```
 
-OpenCV estimates disparity in both directions. The estimator accepts mutually consistent matches and fills small gaps only when a coarse match also agrees with fine-scale neighbours. Camera calibration converts disparity to metric depth. Each export contains a colour photograph, lossless millimetre depth and camera intrinsics. The viewer omits triangles across large depth jumps, so moving sideways exposes gaps around occluded objects.
+OpenCV estimates disparity in both directions. The estimator accepts mutually consistent matches and fills small gaps only when a coarse match also agrees with fine-scale neighbours. Camera calibration converts disparity to metric depth. Each export contains both colour photographs, one lossless millimetre depth grid per camera and the calibrated intrinsics. The right view uses mutually consistent matches. The viewer omits triangles across large depth jumps, so moving sideways exposes gaps around occluded objects.
 
 At 720 pixels wide, errors are measured against the finite reference disparities, resized to the estimator’s resolution. Bad pixels exceed one pixel of disparity error. Coverage is the share of reference pixels with an estimate. Error rates apply to each method’s own valid pixels.
 
@@ -48,3 +48,14 @@ At 720 pixels wide, errors are measured against the finite reference disparities
 | Adirondack | 12.28% / 83.17% | 10.65% / 73.94% |
 
 Stereo photographs, calibration and reference disparities are from Daniel Scharstein et al., *High-Resolution Stereo Datasets with Subpixel-Accurate Ground Truth*, GCPR 2014. [Dataset and publication](https://vision.middlebury.edu/stereo/data/scenes2014/).
+
+## Reconstruct an object from a ring of photos
+
+Download and extract [DinoRing and TempleRing](https://vision.middlebury.edu/mview/data/) from the Middlebury multi-view dataset by Seitz et al., CVPR 2006.
+
+```sh
+python scripts/multiview_preview.py dinoRing previews/Dino
+python scripts/multiview_preview.py templeRing previews/Temple
+```
+
+The script thresholds each photograph, closes small gaps from shadows, and projects a voxel grid into the calibrated silhouettes. Voxels outside more than one silhouette are discarded. Marching cubes turns the surviving volume into a closed mesh. The dinosaur uses the 43 silhouettes marked reliable by the dataset authors out of 48 captured photos. The temple uses all 47. The viewer includes twelve original photos per object, displays the mesh under neutral lighting, and allows a full horizontal orbit. A visual hull estimates exterior shape and leaves recessed areas filled when they never appear in silhouette.

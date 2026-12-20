@@ -9,7 +9,10 @@ import numpy as np
 
 def reconstruct(source, output, width=720):
     calibration = dict(line.split("=", 1) for line in (source / "calib.txt").read_text().splitlines())
-    matrix = np.fromstring(calibration["cam0"].strip("[]").replace(";", " "), sep=" ").reshape(3, 3)
+    def intrinsics(key):
+        return np.fromstring(calibration[key].strip("[]").replace(";", " "), sep=" ").reshape(3, 3)
+
+    matrix, right_matrix = intrinsics("cam0"), intrinsics("cam1")
     scale = width / int(calibration["width"])
     height = round(int(calibration["height"]) * scale)
     size = (width, height)
@@ -32,13 +35,13 @@ def reconstruct(source, output, width=720):
         reverse_at = reverse[y, xr.clip(0, forward.shape[1] - 1)]
         consistent = ((forward > 0) & (xr >= 0) & (xr < forward.shape[1]) &
                       (reverse_at >= -count) & (np.abs(forward + reverse_at) <= 1))
-        return forward, consistent
+        return forward, consistent, reverse
 
-    forward, consistent = estimate(gray, disparities)
+    forward, consistent, reverse = estimate(gray, disparities)
     baseline = forward.copy()
     # Coarser matching gives textureless surfaces a wider support window.
     # Require reciprocal matches there as well and never overwrite a fine match.
-    coarse, supported = estimate([cv2.pyrDown(im) for im in gray], int(np.ceil(disparities / 32)) * 16)
+    coarse, supported, _ = estimate([cv2.pyrDown(im) for im in gray], int(np.ceil(disparities / 32)) * 16)
     coarse_up = cv2.resize(coarse * 2, size, interpolation=cv2.INTER_NEAREST)
     fill = ~consistent & cv2.resize(supported.astype("uint8"), size, interpolation=cv2.INTER_NEAREST).astype(bool)
     # Only bridge small holes whose fine-scale neighbours support that depth.
@@ -55,15 +58,33 @@ def reconstruct(source, output, width=720):
         raise ValueError("Depth exceeds the export's 16-bit millimetre range")
     depth[consistent] = np.rint(z).astype(np.uint16)
     output.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(output / "source.webp"), left, [cv2.IMWRITE_WEBP_QUALITY, 88])
-    # Store high and low bytes in the red and green channels of a lossless PNG.
-    packed = np.zeros((*depth.shape, 3), np.uint8)
-    packed[:, :, 2] = depth >> 8
-    packed[:, :, 1] = depth & 255
-    cv2.imwrite(str(output / "depth.png"), packed)
-    info = dict(width=width, height=height, fx=matrix[0, 0] * scale, fy=matrix[1, 1] * height / int(calibration["height"]),
-                cx=matrix[0, 2] * scale, cy=matrix[1, 2] * height / int(calibration["height"]),
-                median_m=float(np.median(z) / 1000), valid_pixels=int(consistent.sum()))
+    # Reproject the right view too. Keep mutually consistent estimates and
+    # retain its own mesh for inspection from its calibrated camera.
+    y, x = np.indices(depth.shape)
+    right_disparity = -reverse
+    lx = np.rint(x + right_disparity).astype(int)
+    reverse_valid = ((right_disparity > 0) & (right_disparity <= disparities) & (lx < width) &
+                     (np.abs(baseline[y, lx.clip(0, width - 1)] - right_disparity) <= 1))
+    right_depth = np.zeros_like(depth)
+    right_depth[reverse_valid] = np.rint(matrix[0, 0] * scale * float(calibration["baseline"]) /
+        (right_disparity[reverse_valid] + float(calibration["doffs"]) * scale)).astype(np.uint16)
+
+    # Store high and low depth bytes in the red and green channels of a PNG.
+    for image, grid, photo, filename in [(left, depth, "source.webp", "depth.png"),
+                                         (right, right_depth, "right.webp", "right-depth.png")]:
+        cv2.imwrite(str(output / photo), image, [cv2.IMWRITE_WEBP_QUALITY, 88])
+        packed = np.zeros((*grid.shape, 3), np.uint8)
+        packed[:, :, 2] = grid >> 8
+        packed[:, :, 1] = grid & 255
+        cv2.imwrite(str(output / filename), packed)
+    scale_y = height / int(calibration["height"])
+    info = dict(width=width, height=height, fx=matrix[0, 0] * scale, fy=matrix[1, 1] * scale_y,
+                cx=matrix[0, 2] * scale, cy=matrix[1, 2] * scale_y,
+                median_m=float(np.median(z) / 1000), valid_pixels=int(consistent.sum()),
+                frames=["source.webp", "right.webp"], views=2,
+                right=dict(fx=right_matrix[0, 0] * scale, fy=right_matrix[1, 1] * scale_y,
+                           cx=right_matrix[0, 2] * scale, cy=right_matrix[1, 2] * scale_y,
+                           offset=float(calibration["baseline"]) / 1000))
     (output / "camera.json").write_text(json.dumps(info, indent=2) + "\n")
 
     truth_file = source / "disp0.pfm"
